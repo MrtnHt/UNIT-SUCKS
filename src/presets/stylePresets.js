@@ -105,11 +105,31 @@ export const PRESETS = {
   },
 };
 
+/**
+ * Channels every preset receives even when it does not declare them, so adding
+ * a machine to the rig does not mean editing all eight presets. Inactive by
+ * default — switching a new machine on is the user's call, not a surprise.
+ */
+const STAB_STEPS = Array(16).fill(0);
+const STAB_NOTES = Array(16).fill(null);
+for (const [i, note] of [[0, 'C3'], [8, 'D#3'], [11, 'A#2']]) {
+  STAB_STEPS[i] = 1;
+  STAB_NOTES[i] = { note };
+}
+
+const CHANNEL_DEFAULTS = {
+  stab: { active: false, steps: STAB_STEPS, pattern: STAB_NOTES },
+};
+
 export function loadPreset(id) {
   const p = PRESETS[id];
   if (!p) throw new Error(`unknown preset: ${id}`);
   // deep clone so live edits never mutate the preset library
-  return structuredClone(p);
+  const preset = structuredClone(p);
+  for (const [id2, def] of Object.entries(CHANNEL_DEFAULTS)) {
+    if (!preset.channels[id2]) preset.channels[id2] = structuredClone(def);
+  }
+  return preset;
 }
 
 export const PRESET_IDS = Object.keys(PRESETS);

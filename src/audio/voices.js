@@ -183,6 +183,49 @@ export function createHatVoice(cfg = {}) {
 }
 
 /**
+ * Hoover / mentasm stab — the rave signature. The original is an Alpha Juno
+ * patch: a detuned saw stack with a pitch dive into the note, a resonant
+ * lowpass sweep, and heavy chorus for width. Monophonic, because a hoover is
+ * a riff rather than a chord, and because three fat-saw voices on a phone is
+ * already plenty.
+ *
+ * Trigger surface matches the acid voice: `.triggerAttackRelease(note, dur, time)`.
+ */
+export function createStabVoice(cfg = {}) {
+  const out = new Tone.Gain(cfg.level ?? 0.85);
+  const chorus = new Tone.Chorus({
+    frequency: 0.6, delayTime: 3.5, depth: 0.85, wet: cfg.width ?? 0.55,
+  }).connect(out).start();
+  const synth = new Tone.MonoSynth({
+    volume: -8,
+    oscillator: { type: 'fatsawtooth', count: 3, spread: cfg.spread ?? 45 },
+    envelope: { attack: 0.004, decay: 0.3, sustain: 0.25, release: 0.22 },
+    filter: { type: 'lowpass', rolloff: -24, Q: cfg.res ?? 4 },
+    filterEnvelope: {
+      attack: 0.004, decay: 0.26, sustain: 0.22, release: 0.2,
+      baseFrequency: cfg.cutoff ?? 300, octaves: 3.4,
+    },
+    // the short glide is what gives the hoover its dive into pitch
+    portamento: cfg.glide ?? 0.02,
+  }).connect(chorus);
+
+  return {
+    outputNode: out,
+    triggerAttackRelease: (note, dur, time) => synth.triggerAttackRelease(note, dur, time),
+    start: (time) => synth.triggerAttackRelease('C3', '8n', time),
+    stop: (time) => synth.triggerRelease(time),
+    set: (key, v) => {
+      if (key === 'cutoff') synth.filterEnvelope.baseFrequency = 80 * Math.pow(60, clamp01(v));
+      if (key === 'res') synth.filter.Q.value = clamp01(v) * 18;
+      if (key === 'decay') { synth.envelope.decay = 0.05 + clamp01(v) * 0.7; synth.filterEnvelope.decay = 0.05 + clamp01(v) * 0.6; }
+      if (key === 'width') chorus.wet.rampTo(clamp01(v), 0.05);
+      if (key === 'glide') synth.portamento = clamp01(v) * 0.25;
+    },
+    dispose: () => { synth.dispose(); chorus.dispose(); out.dispose(); },
+  };
+}
+
+/**
  * Synthesized breakbeat: no sample to slice, so each of the 16 slice indices
  * maps to a small kick/snare/hat combo — a classic amen-style hit layout.
  * `triggerSlice(time, idx)` mirrors the sample-Player's slice interface (see

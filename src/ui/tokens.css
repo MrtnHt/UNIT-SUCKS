@@ -11,6 +11,8 @@
   --cyan:    #00F0FF;
   --magenta: #FF2BD6;
   --green:   #00FF66;
+  --amber:   #FFB000;   /* rig module accents — one per machine, so a clap is */
+  --violet:  #A66BFF;   /* never mistakable for a hi-hat at a glance          */
   --fringe-r: rgba(255, 43, 214, .35);
   --fringe-c: rgba(0, 240, 255, .35);
 

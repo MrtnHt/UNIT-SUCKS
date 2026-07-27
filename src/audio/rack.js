@@ -23,7 +23,7 @@ import { createDistortion } from './fx/distortion.js';
 import { createDelay } from './fx/delay.js';
 import { createReverb } from './fx/reverb.js';
 import { createFilter } from './fx/filter.js';
-import { createKickVoice, createClapVoice, createHatVoice, createBreakVoice } from './voices.js';
+import { createKickVoice, createClapVoice, createHatVoice, createBreakVoice, createStabVoice } from './voices.js';
 
 const isLoaded = (buffers, name) => buffers.has(name) && buffers.get(name).loaded;
 
@@ -47,12 +47,27 @@ const FX_FACTORY = {
   filter: createFilter,
 };
 
-/** Build the insert pedals declared in a track's fx config, in a stable order. */
+/**
+ * Every track gets filter + distortion + delay at NEUTRAL settings so the rig
+ * always has those controls reachable — a preset that declares none should
+ * still expose knobs that do something. Neutral means inaudible until turned
+ * up (filter wide open, distortion mix 0, delay wet 0), so adding them changes
+ * no existing preset's sound. Reverb stays opt-in: convolution is the one
+ * genuinely expensive node and phones pay for it.
+ */
+const DEFAULT_FX = {
+  filter: { type: 'lowpass', frequency: 18000, Q: 0.7 },
+  distortion: { drive: 0, tone: 0.5, mix: 0 },
+  delay: { time: '8n', feedback: 0.3, wet: 0 },
+};
+
+/** Build the insert pedals for a track, in a stable order. Preset values win. */
 function buildPedals(fxConfig = {}) {
+  const merged = { ...DEFAULT_FX, ...fxConfig };
   const order = ['filter', 'distortion', 'delay', 'reverb'];
   const pedals = [];
   for (const id of order) {
-    if (fxConfig[id]) pedals.push(FX_FACTORY[id](fxConfig[id]));
+    if (merged[id]) pedals.push(FX_FACTORY[id](merged[id]));
   }
   return pedals;
 }
@@ -73,7 +88,12 @@ export async function buildRack(state, { buffers, destination, withPreview = fal
   const glueCompressor = new Tone.Compressor({
     threshold: -12, ratio: 4, attack: 0.003, release: 0.25, knee: 6,
   }).connect(limiter);
-  const sequencerBus = new Tone.Gain(Tone.dbToGain(-3)).connect(glueCompressor);
+  // Master filter sits across the whole sequencer bus (not the preview path):
+  // the one-hand filter sweep is the core live-set gesture.
+  const masterFilter = new Tone.Filter({
+    type: 'lowpass', frequency: 18000, rolloff: -12, Q: 1,
+  }).connect(glueCompressor);
+  const sequencerBus = new Tone.Gain(Tone.dbToGain(-3)).connect(masterFilter);
 
   const meter = new Tone.Meter({ smoothing: 0.9 });
   limiter.connect(meter);
@@ -171,6 +191,10 @@ export async function buildRack(state, { buffers, destination, withPreview = fal
   Tone.connectSeries(acid, acidFilter, ...acidPedalInserts, tracks.acid.channel);
   // (channel already connected to sequencerBus above)
 
+  // STAB — hoover/mentasm rave synth. Same trigger surface as acid.
+  const stab = createStabVoice(ch.stab?.voice ?? {});
+  registerTrack('stab', stab, ch.stab?.fx);
+
   // ---- sequence -----------------------------------------------------------
   const notesOf = (id) => ch[id]?.pattern ?? null; // optional acid note pattern
   const stepsOf = (id) => ch[id]?.steps ?? [];
@@ -193,6 +217,11 @@ export async function buildRack(state, { buffers, destination, withPreview = fal
         const notes = notesOf('acid');
         const note = notes?.[step]?.note ?? 'C2';
         acid.triggerAttackRelease(note, '16n', time);
+      }
+      if (activeOf('stab') && stepsOf('stab')[step]) {
+        const notes = notesOf('stab');
+        const note = notes?.[step]?.note ?? 'C3';
+        stab.triggerAttackRelease(note, '8n', time);
       }
       Tone.Draw.schedule(() => {
         document.dispatchEvent(new CustomEvent('sequencer:step', { detail: { step } }));
@@ -227,12 +256,12 @@ export async function buildRack(state, { buffers, destination, withPreview = fal
     sequence.dispose();
     allPedals.forEach((p) => p.dispose());
     Object.values(tracks).forEach((t) => { t.voice.dispose?.(); t.channel.dispose(); });
-    [acidFilter, sequencerBus, glueCompressor, limiter, meter].forEach((n) => n.dispose());
+    [acidFilter, sequencerBus, masterFilter, glueCompressor, limiter, meter].forEach((n) => n.dispose());
     previewChannel?.dispose();
   }
 
   return {
-    tracks, sequence, hat, acidFilter,
+    tracks, sequence, hat, acidFilter, masterFilter,
     sequencerBus, previewChannel, meter,
     duckSequencer, tailSeconds, dispose,
   };

@@ -1,24 +1,19 @@
 /**
- * UNIT STUDIO — squad-house scene (spec §A).
- * Boot: power scrim → startAudio → PILOT-175 audible <150ms after tap.
- * Gear objects: 5 machines + DIST pedal + poster (long-press → flip-rack).
+ * UNIT STUDIO — the rig.
+ *
+ * Layout: transport / scrollable rack of module faces / always-reachable
+ * performance strip / record shelf. The old "room" of abstract boxes is gone:
+ * a diorama you look at cannot be played, and five identical grey rectangles
+ * made a clap indistinguishable from a hi-hat.
  */
 import { preloadSamples, initLiveRack, unlockAudio, startAudio, stopAudio, setBpm } from '../audio/engine.js';
 import { attachPreview } from '../audio/previewPlayer.js';
 import { loadPreset, PRESETS, PRESET_IDS } from '../presets/stylePresets.js';
-import { openGrid } from './stepGrid.js';
-import { openPedal } from './pedalView.js';
-import { openRackBack } from './rackBack.js';
 import { mountShelf } from './vinylShelf.js';
 import { openShareSheet } from '../export/shareCard.js';
-
-const GEAR = [
-  { track: 'kick',  label: 'KICK 9' },
-  { track: 'clap',  label: 'CLAP 9' },
-  { track: 'hat',   label: 'HI-HAT' },
-  { track: 'acid',  label: 'ACID BOX' },
-  { track: 'break', label: 'BRK-LOOP' },
-];
+import { createKnob } from './knob.js';
+import { MODULES, applyAllParams } from './modules.js';
+import { mountRack, syncMuteLeds, toggleMute, pulseModules } from './rackView.js';
 
 let initialState;
 try {
@@ -35,6 +30,14 @@ export const app = {
   styleIdx: 0,
 };
 
+/** 0..1 -> 80Hz..18kHz, matching the per-module cutoff mapping. */
+const toCutoff = (v) => 80 * Math.pow(225, Math.min(1, Math.max(0, v)));
+
+function applyMaster(app) {
+  const v = app.state.master?.cutoff ?? 1;
+  app.rack?.masterFilter?.frequency.rampTo(toCutoff(v), 0.03);
+}
+
 export async function boot(root) {
   console.log('[boot] starting');
   root.innerHTML = `
@@ -48,30 +51,32 @@ export async function boot(root) {
         </div>
         <button id="style" aria-label="change style">${PRESETS[PRESET_IDS[app.styleIdx]].name}</button>
         <button id="dice" aria-label="randomize">DICE</button>
+        <div class="vu" aria-hidden="true"><i id="vu-bar" style="width:0%"></i></div>
         <button id="share" class="share" aria-label="share">SHARE</button>
       </div>
-      <div class="scene" id="scene">
-        <div class="poster" id="poster">UNIT<small>DEALIN' BEATS<br>SINCE 2015</small></div>
-        <div class="slipmat" id="slipmat"></div>
-        ${GEAR.map((g) => `
-          <div class="gear" data-track="${g.track}">
-            <span class="label">${g.label}</span>
-            <button class="led on" data-mute="${g.track}" aria-label="mute ${g.track}"></button>
-          </div>`).join('')}
-        <div class="gear fx-pedal" data-gear="dist"><span class="label">DIST</span></div>
-        <div class="groovebox" aria-hidden="true">
-          <span class="label">ESX·GROOVE</span>
-          <div class="pads">${Array(8).fill('<i></i>').join('')}</div>
+
+      <div class="rack" id="rack"></div>
+
+      <div class="perf" id="perf">
+        <div class="perf-mutes">
+          ${MODULES.map((m) => `
+            <button class="perf-pad" data-mute="${m.id}" aria-label="mute ${m.sub}"
+                    style="--accent:${m.accent}">${m.id.toUpperCase()}</button>`).join('')}
         </div>
-        <span class="sticker">Tekno sucks</span>
-        <div class="vu" aria-hidden="true"><i id="vu-bar" style="height:0%"></i></div>
+        <div class="perf-macro" id="perf-macro"></div>
       </div>
+
       <div class="shelf-zone" id="shelf"></div>
     </div>
     <div class="scrim" id="scrim"><span class="label" style="font-size:inherit">POWER ON</span></div>
     <div class="fx-grain"></div><div class="fx-scan"></div>`;
 
   const $ = (s) => root.querySelector(s);
+
+  // Read-only handle for debugging and automated checks. This app is played on
+  // phones where DevTools is out of reach, and the boot failure that cost days
+  // was invisible precisely because nothing could be inspected from outside.
+  if (typeof window !== 'undefined') window.__UNIT__ = app;
 
   // --- power scrim: first gesture starts everything -------------------------
   let booted = false;
@@ -112,11 +117,13 @@ export async function boot(root) {
       step('BUILDING RACK…');
       app.rack = await initLiveRack(app.state);
       attachPreview(app.rack);
+      applyAllParams(app.rack, app.state);
+      applyMaster(app);
       await startAudio(app.state.bpm);
       app.playing = true;
       $('#play').textContent = '■';
       scrim.classList.add('off');
-      syncMuteLeds(root);
+      syncMuteLeds(app);
     } catch (err) {
       // A silent freeze is the worst outcome — make failure visible & retryable.
       console.error('[scene] boot failed:', err);
@@ -148,30 +155,33 @@ export async function boot(root) {
   $('#share').addEventListener('click', () => openShareSheet(app));
   $('#style').addEventListener('click', () => cycleStyle(root));
 
-  // --- gear ------------------------------------------------------------------
-  root.querySelectorAll('.gear[data-track]').forEach((el) => {
-    el.addEventListener('click', (e) => {
-      if (e.target.dataset.mute) { toggleMute(e.target.dataset.mute, e.target); return; }
-      openGrid(app, el.dataset.track);
-    });
-  });
-  $('[data-gear="dist"]').addEventListener('click', () => openPedal(app));
+  // --- rack + performance strip ----------------------------------------------
+  mountRack($('#rack'), app);
 
-  // poster long-press 600ms → flip-rack easter egg
-  let pressTimer = null;
-  $('#poster').addEventListener('pointerdown', () => {
-    pressTimer = setTimeout(() => openRackBack(app), 600);
+  app.state.master ??= { cutoff: 1 };
+  const macro = createKnob({
+    label: 'FILTER',
+    value: app.state.master.cutoff,
+    accent: 'var(--cyan)',
+    size: 56,
+    format: (v) => { const hz = toCutoff(v); return hz >= 1000 ? `${(hz / 1000).toFixed(1)}k` : `${Math.round(hz)}`; },
+    onChange: (v) => { app.state.master.cutoff = v; applyMaster(app); },
   });
-  ['pointerup', 'pointerleave'].forEach((ev) =>
-    $('#poster').addEventListener(ev, () => clearTimeout(pressTimer)));
+  $('#perf-macro').appendChild(macro.el);
+
+  for (const pad of root.querySelectorAll('.perf-pad')) {
+    pad.addEventListener('click', () => toggleMute(app, pad.dataset.mute));
+  }
+  syncMuteLeds(app);
 
   // --- live visuals ------------------------------------------------------------
-  document.addEventListener('sequencer:step', () => {
+  document.addEventListener('sequencer:step', (e) => {
     if (!app.rack) return;
     const db = app.rack.meter.getValue();
-    const pct = Math.min(100, Math.max(0, (db + 48) / 48 * 100));
-    $('#vu-bar').style.height = `${pct}%`;
-    $('#slipmat').classList.toggle('fx-spin', app.playing);
+    const pct = Math.min(100, Math.max(0, ((db + 48) / 48) * 100));
+    const bar = $('#vu-bar');
+    if (bar) bar.style.width = `${pct}%`;
+    pulseModules(app, e.detail?.step ?? 0);
   });
 
   mountShelf($('#shelf'), app);
@@ -181,39 +191,31 @@ export async function boot(root) {
 async function cycleStyle(root) {
   app.styleIdx = (app.styleIdx + 1) % PRESET_IDS.length;
   app.state = loadPreset(PRESET_IDS[app.styleIdx]);
+  app.state.master ??= { cutoff: 1 };
   root.querySelector('#style').textContent = PRESETS[PRESET_IDS[app.styleIdx]].name;
   root.querySelector('#bpm').textContent = app.state.bpm;
   if (app.rack) {
     app.rack = await initLiveRack(app.state); // disposes the old graph
     attachPreview(app.rack);
+    applyAllParams(app.rack, app.state);
+    applyMaster(app);
     setBpm(app.state.bpm);
   }
-  syncMuteLeds(root);
-}
-
-function toggleMute(track, led) {
-  const ch = app.state.channels[track];
-  if (!ch) return;
-  ch.active = !ch.active;
-  led.classList.toggle('on', ch.active);
-  app.rack?.tracks[track]?.channel.set({ mute: !ch.active });
-}
-
-function syncMuteLeds(root) {
-  root.querySelectorAll('[data-mute]').forEach((led) => {
-    led.classList.toggle('on', app.state.channels[led.dataset.mute]?.active !== false);
-  });
+  // the new preset carries its own params, so rebuild the faces
+  mountRack(root.querySelector('#rack'), app);
+  syncMuteLeds(app);
 }
 
 /** Genre-safe randomize: kick stays 4-on-floor, density-bounded. */
 function randomize() {
-  const rnd = (density) => Array.from({ length: 16 }, () => Math.random() < density ? 1 : 0);
+  const rnd = (density) => Array.from({ length: 16 }, () => (Math.random() < density ? 1 : 0));
   const ch = app.state.channels;
   ch.clap.steps = rnd(0.2);
   ch.hat.steps = rnd(0.45);
-  if (ch.acid.active) ch.acid.steps = rnd(0.3);
-  if (ch.break.active) {
-    ch.break.slices = ch.break.slices.map((s, i) => Math.random() < 0.3 ? Math.floor(Math.random() * 16) : i);
+  if (ch.acid?.active) ch.acid.steps = rnd(0.3);
+  if (ch.stab?.active) ch.stab.steps = rnd(0.15);
+  if (ch.break?.active) {
+    ch.break.slices = ch.break.slices.map((s, i) => (Math.random() < 0.3 ? Math.floor(Math.random() * 16) : i));
   }
 }
 

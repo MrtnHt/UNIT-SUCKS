@@ -1,17 +1,30 @@
 /**
- * UNIT STUDIO — fullscreen step grid (spec §C.1–C.2).
- * Tabs: KICK CLAP HAT ACID BREAK. Edits mutate app.state directly; the live
- * sequence reads state each pass, so changes land within one loop cycle.
+ * UNIT STUDIO — fullscreen pattern editor.
+ *
+ * Scope is deliberately PATTERN ONLY: which steps fire, and for pitched
+ * machines which note each step plays. Sound shaping (drive, cutoff, decay,
+ * level, fx) belongs to the module panel. They used to overlap — both wrote
+ * `channel.params` with different keys and different Hz mappings for the same
+ * knob — which meant the grid and the panel could disagree about the patch.
+ *
+ * Tabs are derived from MODULES so adding a machine to the rig cannot leave a
+ * track unreachable here (that is exactly how the stab shipped without a tab).
  */
+import { MODULES } from './modules.js';
 
-const TRACKS = ['kick', 'clap', 'hat', 'acid', 'break'];
-const PARAMS = {
-  kick:  [['PITCH', 'kickPitch', 0, 1], ['DECAY', 'kickDecay', 0, 1]],
-  clap:  [['DRIVE', 'drive', 0, 1], ['TONE', 'tone', 0, 1]],
-  hat:   [['DECAY', 'hatDecay', 0, 1], ['OPEN', 'openMix', 0, 1]],
-  acid:  [['CUTOFF', 'cutoff', 0, 1], ['RESO', 'reso', 0, 1]],
-  break: [['SLICE±', 'sliceShift', 0, 1], ['DRIVE', 'drive', 0, 1]],
-};
+/** Machines that play notes rather than one fixed sound. */
+const PITCHED = { acid: { lo: 1, hi: 3 }, stab: { lo: 2, hi: 4 } };
+
+/** Minor pentatonic: any step you drag to lands in key. */
+const SCALE = ['C', 'D#', 'F', 'G', 'A#'];
+
+const PX_PER_SEMITONE = 16;
+
+function noteLadder(lo, hi) {
+  const out = [];
+  for (let oct = lo; oct <= hi; oct++) for (const n of SCALE) out.push(`${n}${oct}`);
+  return out;
+}
 
 let undoSnapshot = null;
 
@@ -22,16 +35,16 @@ export function openGrid(app, focusTrack = 'kick') {
   ov.innerHTML = `
     <header>
       <span class="stamp fx-fringe" id="g-name"></span>
-      <nav id="g-tabs" style="display:flex;gap:4px">
-        ${TRACKS.map((t) => `<button data-tab="${t}" style="min-width:64px">${t.toUpperCase()}</button>`).join('')}
-      </nav>
       <button class="close" aria-label="close">X</button>
     </header>
-    <div id="g-cells" style="display:grid;grid-template-columns:repeat(8,1fr);gap:4px;padding:12px;flex:1;align-content:center"></div>
-    <div id="g-params" style="display:flex;gap:16px;padding:0 12px"></div>
-    <footer style="display:flex;gap:8px;padding:12px">
-      <button id="g-clear" style="flex:1">CLEAR TRACK</button>
-      <button id="g-fill" style="flex:1;border-color:var(--cyan);color:var(--cyan)">FILL 4s</button>
+    <nav id="g-tabs">
+      ${MODULES.map((m) => `<button data-tab="${m.id}">${m.id.toUpperCase()}</button>`).join('')}
+    </nav>
+    <p class="label" id="g-hint"></p>
+    <div id="g-cells"></div>
+    <footer>
+      <button id="g-clear">CLEAR</button>
+      <button id="g-fill" style="border-color:var(--cyan);color:var(--cyan)">FILL 4s</button>
       <button id="g-undo" hidden style="border-color:var(--green);color:var(--green)">UNDO</button>
     </footer>`;
   document.body.appendChild(ov);
@@ -39,118 +52,123 @@ export function openGrid(app, focusTrack = 'kick') {
   let track = focusTrack;
   const $ = (s) => ov.querySelector(s);
 
+  const chan = () => {
+    const ch = (app.state.channels[track] ??= {});
+    ch.steps ??= Array(16).fill(0);
+    if (PITCHED[track]) ch.pattern ??= Array(16).fill(null);
+    return ch;
+  };
+
+  function ladder() {
+    const r = PITCHED[track];
+    return r ? noteLadder(r.lo, r.hi) : null;
+  }
+
   function render() {
-    $('#g-name').textContent = track.toUpperCase();
-    ov.querySelectorAll('[data-tab]').forEach((b) =>
-      b.style.borderColor = b.dataset.tab === track ? 'var(--cyan)' : '');
-    const ch = app.state.channels[track];
-    $('#g-cells').innerHTML = ch.steps.map((on, i) => `
-      <button data-step="${i}" aria-label="step ${i + 1}" style="aspect-ratio:1;min-height:44px;
-        ${on ? 'background:var(--cyan);color:var(--ink)' : 'background:var(--ink-2)'}">${on ? '■' : ''}</button>`).join('');
-    $('#g-params').innerHTML = PARAMS[track].map(([lbl, key]) => `
-      <label class="label" style="flex:1;display:block">${lbl}
-        <input type="range" data-param="${key}" min="0" max="1" step="0.01"
-          value="${ch.params?.[key] ?? 0.5}" style="width:100%;min-height:44px">
-      </label>`).join('');
+    const mod = MODULES.find((m) => m.id === track);
+    $('#g-name').textContent = mod ? mod.name : track.toUpperCase();
+    $('#g-name').style.color = mod?.accent ?? 'var(--paper)';
+    ov.querySelectorAll('[data-tab]').forEach((b) => {
+      b.style.borderColor = b.dataset.tab === track ? 'var(--cyan)' : '';
+      b.style.color = b.dataset.tab === track ? 'var(--cyan)' : '';
+    });
+
+    const ch = chan();
+    const notes = ladder();
+    $('#g-hint').textContent = notes
+      ? 'TAP = HIT · DRAG UP/DOWN ON A HIT = PITCH'
+      : 'TAP = HIT';
+
+    $('#g-cells').innerHTML = ch.steps.map((on, i) => {
+      const note = notes ? (ch.pattern?.[i]?.note ?? notes[0]) : null;
+      return `<button class="g-cell${on ? ' on' : ''}" data-step="${i}" aria-label="step ${i + 1}"
+        style="${on ? `background:${mod?.accent ?? 'var(--cyan)'};color:var(--ink)` : ''}"
+        >${on ? (note ?? '') : ''}</button>`;
+    }).join('');
   }
   render();
 
-  // wide layout: 1×16 on landscape ≥768
-  if (matchMedia('(min-width: 768px)').matches) {
-    $('#g-cells').style.gridTemplateColumns = 'repeat(16, 1fr)';
-  }
+  // --- edit: tap toggles, vertical drag on a live cell sets pitch ------------
+  let drag = null;
+
+  $('#g-cells').addEventListener('pointerdown', (e) => {
+    const cell = e.target.closest('[data-step]');
+    if (!cell) return;
+    const notes = ladder();
+    const ch = chan();
+    const i = +cell.dataset.step;
+    if (!notes || !ch.steps[i]) return; // pitch drag only on an existing hit
+    const cur = ch.pattern?.[i]?.note ?? notes[0];
+    drag = { i, y: e.clientY, base: Math.max(0, notes.indexOf(cur)), moved: false };
+    cell.setPointerCapture(e.pointerId);
+  });
+
+  $('#g-cells').addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const notes = ladder();
+    const dy = drag.y - e.clientY;
+    if (Math.abs(dy) < PX_PER_SEMITONE) return;
+    drag.moved = true;
+    const idx = Math.min(notes.length - 1, Math.max(0, drag.base + Math.round(dy / PX_PER_SEMITONE)));
+    const ch = chan();
+    (ch.pattern ??= Array(16).fill(null))[drag.i] = { note: notes[idx] };
+    render();
+  });
+
+  ['pointerup', 'pointercancel'].forEach((ev) =>
+    $('#g-cells').addEventListener(ev, () => { drag = null; }));
 
   ov.addEventListener('click', (e) => {
     const t = e.target;
     if (t.classList.contains('close')) return close(ov);
     if (t.dataset.tab) { track = t.dataset.tab; render(); return; }
+
     if (t.dataset.step != null) {
-      const ch = app.state.channels[track];
+      if (drag?.moved) return; // a pitch drag must not also toggle the step
+      const ch = chan();
       const i = +t.dataset.step;
       ch.steps[i] = ch.steps[i] ? 0 : 1;
+      // a newly lit pitched step needs a note to play
+      if (ch.steps[i] && PITCHED[track] && !ch.pattern?.[i]) {
+        (ch.pattern ??= Array(16).fill(null))[i] = { note: ladder()[0] };
+      }
       render();
       return;
     }
+
     if (t.id === 'g-clear' || t.id === 'g-fill') {
-      const ch = app.state.channels[track];
+      const ch = chan();
       undoSnapshot = { track, steps: [...ch.steps] };
       ch.steps = t.id === 'g-clear'
         ? Array(16).fill(0)
-        : ch.steps.map((v, i) => i % 4 === 0 ? 1 : v);
+        : ch.steps.map((v, i) => (i % 4 === 0 ? 1 : v));
       $('#g-undo').hidden = false;
       setTimeout(() => { $('#g-undo').hidden = true; undoSnapshot = null; }, 4000);
       render();
       return;
     }
+
     if (t.id === 'g-undo' && undoSnapshot) {
       app.state.channels[undoSnapshot.track].steps = undoSnapshot.steps;
       undoSnapshot = null; t.hidden = true; render();
     }
   });
 
-  ov.addEventListener('input', (e) => {
-    const key = e.target.dataset.param;
-    if (!key) return;
-    const v = +e.target.value;
-    const ch = app.state.channels[track];
-    (ch.params ??= {})[key] = v;
-    applyParam(app, track, key, v);
-  });
-
   // current-step sweep
   const sweep = (e) => {
     const cells = ov.querySelectorAll('[data-step]');
-    cells.forEach((c) => c.style.outline = '');
+    cells.forEach((c) => { c.style.outline = ''; });
     const cell = cells[e.detail.step];
     if (cell) cell.style.outline = '2px solid var(--paper)';
   };
   document.addEventListener('sequencer:step', sweep);
-  ov.addEventListener('remove', () => document.removeEventListener('sequencer:step', sweep));
 
-  // swipe-down ≥80px closes
-  let y0 = null;
-  ov.addEventListener('pointerdown', (e) => { y0 = e.clientY; });
-  ov.addEventListener('pointerup', (e) => { if (y0 != null && e.clientY - y0 >= 80) close(ov); y0 = null; });
+  ov.querySelector('.close').addEventListener('click', () => {
+    document.removeEventListener('sequencer:step', sweep);
+  });
 }
 
 function close(ov) {
   ov.style.animation = 'snap-in 120ms steps(2) reverse';
   setTimeout(() => ov.remove(), 120);
-}
-
-/** Map grid sliders onto live rack handles (best-effort; state is authoritative). */
-function applyParam(app, track, key, v) {
-  const t = app.rack?.tracks[track];
-  const ch = app.state.channels[track];
-  switch (key) {
-    case 'drive': {
-      (ch.fx ??= {}).distortion = { ...(ch.fx.distortion ?? { tone: 0.7, mix: 1 }), drive: v };
-      t?.pedals.find((p) => p.id === 'distortion')?.setDrive(v);
-      break;
-    }
-    case 'tone': {
-      if (ch.fx?.distortion) ch.fx.distortion.tone = v;
-      t?.pedals.find((p) => p.id === 'distortion')?.setTone(v);
-      break;
-    }
-    case 'cutoff': app.rack?.acidFilter.frequency.rampTo(200 + v * 4800, 0.03); break;
-    case 'reso': app.rack?.acidFilter.Q.rampTo(1 + v * 14, 0.03); break;
-    case 'kickPitch': {
-      const p = app.rack?.tracks.kick?.voice;
-      if (p?.set) p.set('pitch', v);          // synth voice
-      else if (p) p.playbackRate = 0.7 + v * 0.6; // sample Player
-      break;
-    }
-    case 'kickDecay': app.rack?.tracks.kick?.voice.set?.('decay', v); break;
-    case 'hatDecay':  app.rack?.tracks.hat?.voice.set?.('decay', v); break;
-    case 'openMix': { // probability of open hat on active steps
-      ch.open = ch.steps.map((on, i) => on && (i % 8 === 7 || Math.random() < v * 0.3) ? 1 : 0);
-      break;
-    }
-    case 'sliceShift': { // rotate slice map — instant re-chop
-      const shift = Math.round(v * 15);
-      ch.slices = ch.slices.map((_, i) => (i + shift) % 16);
-      break;
-    }
-  }
 }

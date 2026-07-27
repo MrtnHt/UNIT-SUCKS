@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>voice probe</title></head>
+<body>
+<pre id="out">running…</pre>
+<script type="module">
+import * as Tone from 'tone';
+import { createKickVoice, createClapVoice, createHatVoice, createBreakVoice } from '../src/audio/voices.js';
+
+// --- metrics ---------------------------------------------------------------
+// crest = peak/rms. A pure sine is ~1.41; hard clipping drives it toward 1.0,
+// so it is a direct read on "is this actually distorted".
+// bright = rms(first difference)/rms(x): a cheap high-frequency energy proxy.
+// bursts = count of distinct attack transients (clap must show more than one).
+function metrics(data, sampleRate) {
+  let peak = 0, sumSq = 0, sumDiffSq = 0, prev = 0;
+  for (let i = 0; i < data.length; i++) {
+    const x = data[i];
+    const a = Math.abs(x);
+    if (a > peak) peak = a;
+    sumSq += x * x;
+    const d = x - prev; sumDiffSq += d * d; prev = x;
+  }
+  const rms = Math.sqrt(sumSq / data.length);
+  const rmsDiff = Math.sqrt(sumDiffSq / data.length);
+
+  // envelope follower -> count attacks
+  const win = Math.max(1, Math.round(sampleRate * 0.002));
+  const env = [];
+  for (let i = 0; i < data.length; i += win) {
+    let m = 0;
+    for (let j = i; j < Math.min(i + win, data.length); j++) m = Math.max(m, Math.abs(data[j]));
+    env.push(m);
+  }
+  const thr = peak * 0.25;
+  let bursts = 0, armed = true;
+  for (let i = 1; i < env.length; i++) {
+    if (armed && env[i] > thr && env[i] > env[i - 1]) { bursts++; armed = false; }
+    if (!armed && env[i] < thr * 0.5) armed = true;
+  }
+
+  // audible tail length (last index above -40dB of peak)
+  let last = 0;
+  for (let i = data.length - 1; i >= 0; i--) { if (Math.abs(data[i]) > peak * 0.01) { last = i; break; } }
+
+  return {
+    peak: +peak.toFixed(4),
+    rms: +rms.toFixed(4),
+    crest: rms > 0 ? +(peak / rms).toFixed(2) : 0,
+    bright: rms > 0 ? +(rmsDiff / rms).toFixed(3) : 0,
+    bursts,
+    tail_ms: Math.round((last / sampleRate) * 1000),
+  };
+}
+
+async function render(build, dur = 1.2) {
+  const buf = await Tone.Offline(() => {
+    const v = build();
+    v.outputNode.toDestination();
+    v.fire(0.02);
+  }, dur);
+  return metrics(buf.getChannelData(0), buf.sampleRate);
+}
+
+// OLD kick, reconstructed verbatim for a like-for-like A/B.
+function oldKick() {
+  const out = new Tone.Gain(1);
+  const synth = new Tone.MembraneSynth({
+    pitchDecay: 0.045, octaves: 8, oscillator: { type: 'sine' },
+    envelope: { attack: 0.001, decay: 0.4, sustain: 0, release: 0.03 },
+  }).connect(out);
+  return { outputNode: out, fire: (t) => synth.triggerAttackRelease(41, '8n', t) };
+}
+function oldClap() {
+  const out = new Tone.Gain(1);
+  const band = new Tone.Filter({ type: 'bandpass', frequency: 1200, Q: 1.4 }).connect(out);
+  const noise = new Tone.NoiseSynth({
+    noise: { type: 'white' },
+    envelope: { attack: 0.001, decay: 0.12, sustain: 0, release: 0.02 },
+  }).connect(band);
+  return { outputNode: out, fire: (t) => noise.triggerAttackRelease('16n', t) };
+}
+function oldHat() {
+  const out = new Tone.Gain(1);
+  const hp = new Tone.Filter({ type: 'highpass', frequency: 7000, Q: 0.8 }).connect(out);
+  const n = new Tone.NoiseSynth({
+    noise: { type: 'white' },
+    envelope: { attack: 0.001, decay: 0.03, sustain: 0, release: 0.01 },
+  }).connect(hp);
+  return { outputNode: out, fire: (t) => n.triggerAttackRelease('32n', t) };
+}
+
+const wrap = (make, fire) => () => { const v = make(); return { outputNode: v.outputNode, fire: (t) => fire(v, t) }; };
+
+const results = {};
+try {
+  results['kick OLD']  = await render(oldKick);
+  results['kick NEW']  = await render(wrap(() => createKickVoice(), (v, t) => v.start(t)));
+  results['kick NEW drive=0'] = await render(wrap(() => createKickVoice({ drive: 0 }), (v, t) => v.start(t)));
+  results['clap OLD']  = await render(oldClap, 0.6);
+  results['clap NEW']  = await render(wrap(() => createClapVoice(), (v, t) => v.start(t)), 0.6);
+  results['hat OLD']   = await render(oldHat, 0.4);
+  results['hat NEW']   = await render(wrap(() => createHatVoice(), (v, t) => v.trigger(t, false)), 0.4);
+  results['hatOpen NEW'] = await render(wrap(() => createHatVoice(), (v, t) => v.trigger(t, true)), 0.8);
+  results['break NEW'] = await render(wrap(() => createBreakVoice(), (v, t) => v.triggerSlice(t, 0)), 0.6);
+
+  // isolate: is the short open-hat tail the envelope, or the 7k highpass?
+  const rawMetal = (decay, hpFreq) => () => {
+    const out = new Tone.Gain(1);
+    let node = out;
+    if (hpFreq) node = new Tone.Filter({ type: 'highpass', frequency: hpFreq, Q: 0.8 }).connect(out);
+    const m = new Tone.MetalSynth({
+      volume: -6, frequency: 250, harmonicity: 5.1, modulationIndex: 32,
+      resonance: 4000, octaves: 1.5,
+      envelope: { attack: 0.001, decay, release: 0.01 },
+    }).connect(node);
+    return { outputNode: out, fire: (t) => m.triggerAttackRelease('4n', t) };
+  };
+  results['metal d.35 noHP'] = await render(rawMetal(0.35, 0), 0.9);
+  results['metal d.35 hp2k'] = await render(rawMetal(0.35, 2000), 0.9);
+  results['metal d.35 hp7k'] = await render(rawMetal(0.35, 7000), 0.9);
+  results['metal d1.2 noHP'] = await render(rawMetal(1.2, 0), 0.9);
+} catch (e) {
+  results.ERROR = String(e && e.stack || e);
+}
+window.__RESULTS__ = results;
+document.getElementById('out').textContent = JSON.stringify(results, null, 2);
+</script>
+</body>
+</html>

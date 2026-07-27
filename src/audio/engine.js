@@ -15,21 +15,31 @@ import { buildRack } from './rack.js';
 // 1. Context — created once, before any node, tuned for feel over safety.
 // ---------------------------------------------------------------------------
 
-let context;
-try {
+// CREATED LAZILY, INSIDE THE FIRST USER GESTURE — never at module import.
+// Android Chrome puts a context constructed before user activation into a
+// suspended state that resume() cannot reliably bring back; the promise then
+// never settles and the boot handler hangs forever with no error. Every entry
+// point that needs audio goes through ensureContext() so the context is born
+// inside the tap that unlocks it.
+let context = null;
+
+function ensureContext() {
+  if (context) return context;
   context = new Tone.Context({
     latencyHint: 'interactive',
     lookAhead: 0.05,
     updateInterval: 0.02,
   });
   Tone.setContext(context);
-} catch (err) {
-  console.error('[engine] Tone.Context creation failed:', err.message);
-  // Create a fallback context — still may fail, but allows boot to continue
-  context = Tone.getContext();
+  return context;
+}
+
+export function getContextState() {
+  return context ? context.rawContext.state : 'uncreated';
 }
 
 export function getLatencyReport() {
+  if (!context) return { state: 'uncreated' };
   const raw = context.rawContext;
   return {
     baseLatency: raw.baseLatency ?? null,
@@ -58,33 +68,52 @@ const SAMPLE_MANIFEST = {
   break: 'samples/amen-replay-165.wav',
 };
 
-export const buffers = new Tone.ToneAudioBuffers();
+// Lazy for the same reason as the context: constructing a ToneAudioBuffers
+// binds it to a context, which would create one at import time and reintroduce
+// the pre-gesture context this module exists to avoid.
+let buffers = null;
+
+export function getBuffers() {
+  if (!buffers) {
+    ensureContext();
+    buffers = new Tone.ToneAudioBuffers();
+  }
+  return buffers;
+}
 
 /**
  * Attempts to decode every sample; NEVER rejects. A missing/failed file is
  * logged and skipped — rack.js synthesizes that voice instead. Resolves with
  * the buffers once all attempts settle.
+ *
+ * MUST be called after unlockAudio() — it touches the audio context.
  */
 const SAMPLE_LOAD_TIMEOUT_MS = 2500;
 
 export function preloadSamples(manifest = SAMPLE_MANIFEST) {
+  const buffers = getBuffers();
   const entries = Object.entries(manifest);
   if (entries.length === 0) return Promise.resolve(buffers);
-  return Promise.all(entries.map(([name, url]) => Promise.race([
-    new Promise((res) => {
-      buffers.add(
-        name, url,
-        () => res(true),
-        () => { console.warn(`[engine] no sample for "${name}" — synthesizing`); res(false); },
-      );
-    }),
-    // A stalled fetch (e.g. a rewrite serving HTML that decodeAudioData
-    // never settles on) must never block boot — cap the wait per file.
-    new Promise((res) => setTimeout(() => {
+  return Promise.all(entries.map(([name, url]) => new Promise((res) => {
+    // A stalled fetch (e.g. a rewrite serving HTML that decodeAudioData never
+    // settles on) must never block boot — cap the wait per file. The timer is
+    // cleared once the buffer settles, so a file that 404s fast does not also
+    // log a bogus timeout 2.5s later.
+    const timer = setTimeout(() => {
       console.warn(`[engine] sample "${name}" timed out — synthesizing`);
       res(false);
-    }, SAMPLE_LOAD_TIMEOUT_MS)),
-  ]))).then(() => buffers);
+    }, SAMPLE_LOAD_TIMEOUT_MS);
+    const settle = (ok, msg) => {
+      clearTimeout(timer);
+      if (msg) console.warn(msg);
+      res(ok);
+    };
+    buffers.add(
+      name, url,
+      () => settle(true),
+      () => settle(false, `[engine] no sample for "${name}" — synthesizing`),
+    );
+  }))).then(() => buffers);
 }
 
 // ---------------------------------------------------------------------------
@@ -95,8 +124,9 @@ let liveRack = null;
 
 /** Build (or rebuild) the live audio graph from a state snapshot. */
 export async function initLiveRack(state) {
+  ensureContext();
   if (liveRack) liveRack.dispose();
-  liveRack = await buildRack(state, { buffers, withPreview: true });
+  liveRack = await buildRack(state, { buffers: getBuffers(), withPreview: true });
   return liveRack;
 }
 
@@ -110,16 +140,38 @@ export function getMasterMeter() { return liveRack?.meter ?? null; }
 // ---------------------------------------------------------------------------
 
 /**
- * Resume the AudioContext. MUST run synchronously-ish inside the user's first
- * gesture, BEFORE any awaited work (sample fetch), or browsers expire the
- * activation and resume() hangs forever. Call this first, build the rack, then
- * startAudio() to roll the transport once the sequence exists.
+ * Create AND resume the AudioContext, inside the user's first gesture, before
+ * any other awaited work. Two hard rules learned from a mobile boot hang:
+ *
+ *   1. The context is CONSTRUCTED here, not at import — see ensureContext().
+ *   2. This can never wait forever. On some Android builds resume() returns a
+ *      promise that never settles; without a cap the boot handler hangs with
+ *      no error and the UI looks simply dead. On timeout we throw with the
+ *      context state attached so the failure is visible on screen.
  */
+const UNLOCK_TIMEOUT_MS = 4000;
+
 export async function unlockAudio() {
-  await Tone.start();
+  const ctx = ensureContext();
+  let timer;
+  try {
+    await Promise.race([
+      Tone.start(),
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`audio unlock timed out (state: ${ctx.rawContext.state})`)),
+          UNLOCK_TIMEOUT_MS,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+  return ctx.rawContext.state;
 }
 
 export async function startAudio(bpm = 175) {
+  ensureContext();
   await Tone.start(); // no-op once already running
   Tone.getTransport().bpm.value = bpm;
   Tone.getTransport().start('+0.05');

@@ -3,7 +3,7 @@
  * Boot: power scrim → startAudio → PILOT-175 audible <150ms after tap.
  * Gear objects: 5 machines + DIST pedal + poster (long-press → flip-rack).
  */
-import { preloadSamples, initLiveRack, unlockAudio, startAudio, stopAudio, setBpm, buffers } from '../audio/engine.js';
+import { preloadSamples, initLiveRack, unlockAudio, startAudio, stopAudio, setBpm } from '../audio/engine.js';
 import { attachPreview } from '../audio/previewPlayer.js';
 import { loadPreset, PRESETS, PRESET_IDS } from '../presets/stylePresets.js';
 import { openGrid } from './stepGrid.js';
@@ -72,7 +72,6 @@ export async function boot(root) {
     <div class="fx-grain"></div><div class="fx-scan"></div>`;
 
   const $ = (s) => root.querySelector(s);
-  const loading = preloadSamples().catch((e) => { console.warn('[scene] samples:', e.message); return null; });
 
   // --- power scrim: first gesture starts everything -------------------------
   let booted = false;
@@ -81,42 +80,54 @@ export async function boot(root) {
     console.error('[studioScene] scrim element not found');
     return;
   }
-  console.log('[studioScene] attaching scrim listener');
+  const label = scrim.querySelector('.label');
+
+  // Boot progress is written to the SCRIM, not just the console. This runs on
+  // phones where DevTools is unreachable, so a stage that never advances has to
+  // be readable on the screen itself — a silently dead panel is the one failure
+  // mode that cannot be diagnosed remotely.
+  const step = (text) => {
+    console.log('[boot]', text);
+    if (label) label.textContent = text;
+  };
+
   scrim.addEventListener('pointerdown', async () => {
-    console.log('[scrim] click detected, booted=', booted);
     if (booted) return;
     booted = true;
+    // First statement, before any await: proves the tap landed even if every
+    // stage after it hangs.
+    step('STARTING…');
     try {
-      // 1. Unlock the AudioContext FIRST, inside the gesture, BEFORE any
-      //    awaited work — browsers (esp. Safari) expire "user activation" once
-      //    async work runs first, and resume() then hangs forever.
-      await unlockAudio();
-      $('#scrim').querySelector('.label').textContent = 'LOADING TAPE…';
-      // 2. Samples (fast: missing files error out immediately; a stalled
-      //    decode is capped by the per-file timeout in preloadSamples).
-      await loading;
+      // 1. Create AND resume the AudioContext inside this gesture. The context
+      //    is constructed here (not at import) because a context born before
+      //    user activation cannot be reliably resumed on Android Chrome.
+      //    unlockAudio() is time-capped, so it can never hang the handler.
+      const audioState = await unlockAudio();
+      // 2. Samples are an optional override layer; missing files 404 fast and
+      //    each decode is capped, so this cannot block boot either.
+      step(`AUDIO ${String(audioState).toUpperCase()} — LOADING TAPE…`);
+      await preloadSamples().catch((e) => { console.warn('[scene] samples:', e.message); });
       // 3. Build the graph (synthesizes any voice without a sample), THEN roll
       //    the transport — so the sequence exists before playback starts.
+      step('BUILDING RACK…');
       app.rack = await initLiveRack(app.state);
       attachPreview(app.rack);
       await startAudio(app.state.bpm);
       app.playing = true;
       $('#play').textContent = '■';
-      $('#scrim').classList.add('off');
+      scrim.classList.add('off');
       syncMuteLeds(root);
     } catch (err) {
       // A silent freeze is the worst outcome — make failure visible & retryable.
       console.error('[scene] boot failed:', err);
-      const label = $('#scrim')?.querySelector('.label');
       if (label) {
-        label.textContent = `FOUT: ${err.message}`;
+        label.textContent = `FOUT: ${err.message} — TIK OPNIEUW`;
         label.style.color = '#ff2bd6';
         label.style.fontSize = '12px';
       }
       booted = false;
     }
   });
-  console.log('[studioScene] boot complete, scrim ready');
 
   // --- transport -------------------------------------------------------------
   $('#play').addEventListener('click', () => {

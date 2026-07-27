@@ -5,7 +5,7 @@
  * Web Share API with download fallback.
  */
 import { renderLoop, audioBufferToWav } from './renderLoop.js';
-import { buffers } from '../audio/engine.js';
+import { getBuffers } from '../audio/engine.js';
 import { classify } from '../integration/tasteProfile.js';
 
 const FORMATS = {
@@ -37,7 +37,7 @@ export function openShareSheet(app) {
     const status = ov.querySelector('#share-status');
     status.textContent = 'RENDERING…';
     try {
-      const buffer = await renderLoop(app.state, buffers, 2);
+      const buffer = await renderLoop(app.state, getBuffers(), 2);
       const tag = classify(app.state).primaryTag ?? 'tekno';
       const png = await composeCard(buffer, FORMATS[id], app.state.bpm, tag);
       const wav = audioBufferToWav(buffer);

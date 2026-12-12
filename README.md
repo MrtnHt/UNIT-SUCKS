@@ -91,3 +91,8 @@ Optional overrides:
   recording.** The Winstons original is restricted; playing it here (commercial app, store kiosk)
   triggers mechanicals and licensing liability. Use a clean breakbeat sample pack or commission
   a re-recorded variant. Provenance: document the source pack name and link in your deployment notes.
+
+
+## Licentie, disclaimer en voorwaarden
+
+© 2026 MrtnHt / Vlugge Japie. Alle rechten voorbehouden — zie [LICENSE](LICENSE) en [TERMS.md](TERMS.md) voor de disclaimer en gebruiksvoorwaarden. De repository is openbaar zichtbaar maar niet open source.
